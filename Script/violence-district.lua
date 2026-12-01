@@ -16598,6 +16598,25 @@ AutoParry.IsKillerFlickingAway = LPH_NO_VIRTUALIZE(function(kChar, kHrp, myHrp, 
     local angErr = ((toMeAng - lookAng + math.pi) % (2 * math.pi)) - math.pi
     return (rate * angErr) < 0 and bestDot < 0.45
 end)
+do
+    -- never let a failed flick-away check break the whole parry scan
+    local origFlick = AutoParry.IsKillerFlickingAway
+    AutoParry.IsKillerFlickingAway = function(...)
+        local ok, res = pcall(origFlick, ...)
+        if ok then return res == true end
+        return false
+    end
+end
+-- Anti-Fake relies on live look vectors; on a laggy link they are stale, so fall back to normal checks
+AutoParry.IsAntiFakeActive = LPH_NO_VIRTUALIZE(function(isDashSkill, lagSec, latencySec)
+    if Config.AutoParry_AntiFake ~= true or isDashSkill then return false end
+    if (lagSec or 0) >= 0.14 or (latencySec or 0) >= 0.30 then return false end
+    return true
+end)
+-- Legit Mode: small tolerance so jitter at the circle edge does not make parries flicker on/off
+AutoParry.GetLegitTolerance = LPH_NO_VIRTUALIZE(function(lagSec)
+    return 0.35 + math.clamp((lagSec or 0) * 2.0, 0, 0.6)
+end)
 AutoParry.GetAntiFakeHoldSec = LPH_NO_VIRTUALIZE(function()
     return 0
 end)
@@ -16640,7 +16659,7 @@ AutoParry.CheckKillerHitboxThreat = LPH_NO_VIRTUALIZE(function(kHrp, myHrp, cfgR
     local trailDelta = (trailPos and (trailPos - myHrp.Position)) or Vector3.zero
     local hasTrail = (trailDelta.Magnitude > 0.15)
     local dirs = {}
-    local antiFakeOn = (Config.AutoParry_AntiFake == true) and (not isDashSkill)
+    local antiFakeOn = AutoParry.IsAntiFakeActive(isDashSkill, AutoParry.GetKillerLagSeconds(kChar, kHrp), effLatency)
     if AutoParry.GetKillerLookVectors then
         local pL, sL, hL = AutoParry.GetKillerLookVectors(kChar, kHrp)
         if antiFakeOn then
@@ -16879,7 +16898,7 @@ AutoParry.ShouldParrySwing = LPH_NO_VIRTUALIZE(function(kHrp, myHrp, maxRange, r
     local antiFeint = (Config.AutoParry_AntiFeint ~= false)
     local userRadius = tonumber(Config.AutoParry_Radius) or 13.0
     local dist, reach, isDashSkill, isLunging, kPos, kPosSrv, trailPos, effPing, kLagSec, hitboxThreat, obbGap, kSpd, closingSpd, rawDist, originGap = AutoParry.GetSwingMetrics(kHrp, myHrp, maxRange, remainingActive)
-    if Config.AutoParry_LegitMode == true and rawDist > userRadius then
+    if Config.AutoParry_LegitMode == true and rawDist > (userRadius + AutoParry.GetLegitTolerance(kLagSec)) then
         recordParryTrace("SKIP_CIRCLE", rawDist, userRadius)
         return false, rawDist, "CIRCLE"
     elseif (not isDashSkill) and closingSpd < 4.0 and rawDist > userRadius then
@@ -16895,7 +16914,7 @@ AutoParry.ShouldParrySwing = LPH_NO_VIRTUALIZE(function(kHrp, myHrp, maxRange, r
         return false, dist, "TEAM"
     end
     local bestDot = 1.0
-    local antiFakeActive = (Config.AutoParry_AntiFake == true) and (not isDashSkill)
+    local antiFakeActive = AutoParry.IsAntiFakeActive(isDashSkill, kLagSec, effPing)
     local lagClipBonus = (kLagSec >= 0.08) and math.clamp(kLagSec * 1.5, 0, 0.5) or 0.0
     local inHurtboxOverlap
     if antiFakeActive then
@@ -17854,6 +17873,7 @@ function AutoParry.Init()
             if checkAllKillersAndParry then
                 checkAllKillersAndParry("Heartbeat")
             end
+            AutoParry.LastHBCheckClock = os.clock()
         end))
         table.insert(ScriptConnections, preTrackConn)
         local preRenderConn = RunService.RenderStepped:Connect(LPH_NO_VIRTUALIZE(function(dt)
@@ -17871,7 +17891,8 @@ function AutoParry.Init()
                 AutoParry.AvgFrameDt = prevAvg * (1 - alpha) + clampedDt * alpha
             end
             local isMobParry = (Config.PlatformMode == "Mobile") or (_G.Nexara_IsMobileDevice and _G.Nexara_IsMobileDevice() == true)
-            if (not isMobParry) or (AutoParry.HasActiveKillerThreat and AutoParry.HasActiveKillerThreat()) or (lastNearestKillerDist <= 14.0) then
+            local vLagging = (AutoParry.AvgFrameDt or 0.016) > 0.024 and (os.clock() - (AutoParry.LastHBCheckClock or 0)) < 0.03
+            if (not vLagging) and ((not isMobParry) or (AutoParry.HasActiveKillerThreat and AutoParry.HasActiveKillerThreat()) or (lastNearestKillerDist <= 14.0)) then
                 sampleKillerAndMyState()
                 if checkAllKillersAndParry then
                     checkAllKillersAndParry("RenderStep")
@@ -18105,11 +18126,11 @@ function AutoParry.Init()
                                                 local holdStart = AutoParry.TrackStartTick[tr] or nowT
                                                 local holdElapsed = math.max(tr.TimePosition or 0, nowT - holdStart)
                                                 local maxHoldTime = 0.60 * lungeBoost
-                                                local antiFakeH = (Config.AutoParry_AntiFake == true)
+                                                local antiFakeH = AutoParry.IsAntiFakeActive(false, AutoParry.GetKillerLagSeconds(kChar, kHrp), nil)
                                                 if holdElapsed <= (maxHoldTime + 0.25) then
                                                     local distH, reachH, _, _, _, kPosSrvH, trailPosH, effLatH, _, threatH, _, _, _, rawDistH = AutoParry.GetSwingMetrics(kHrp, myHrp, kEffRange, 0.26)
                                                     local userRadH = baseMaxRange
-                                                    local inCircleH = rawDistH <= (Config.AutoParry_LegitMode == true and userRadH or (userRadH + 1.1))
+                                                    local inCircleH = rawDistH <= (Config.AutoParry_LegitMode == true and (userRadH + AutoParry.GetLegitTolerance(0)) or (userRadH + 1.1))
                                                     local spinTowardH = AutoParry.IsKillerSpinningToward(kChar, kHrp, myHrp)
                                                     local standH = AutoParry.GetStandingBladeReach(kChar)
                                                     local flickAwayH = antiFakeH and rawDistH > 2.2
